@@ -18,3 +18,5 @@ __pycache__/
 .vscode/*
 !.vscode/settings.json
 dashboard_local.py
+datasets/
+data/*.db*

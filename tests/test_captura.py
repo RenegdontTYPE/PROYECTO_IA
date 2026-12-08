@@ -19,8 +19,10 @@ if directorio_raiz not in sys.path:
     sys.path.insert(0, directorio_raiz)
 
 from captura.captura import leer_pcap
-from captura.flujos import GestorFlujos
+from captura.correlacion import CorrelacionadorRed
+from captura.flujos import FlujoRed, GestorFlujos
 from captura.extraer_features import extraer_features_flujo, CARACTERISTICAS_ESPERADAS
+from captura.almacen_sqlite import AlmacenSQLite
 from ml.inferencia import MotorInferencia
 
 class TestCapturaFlujos(unittest.TestCase):
@@ -70,6 +72,61 @@ class TestCapturaFlujos(unittest.TestCase):
             self.assertIn("alerta_general", resultado)
             self.assertIn("RandomForest_Clasificacion", resultado)
             self.assertIn("XGBoost_Clasificacion", resultado)
+
+    def test_expiracion_silenciosa_y_sqlite(self):
+        """Verifica expiración sin paquetes nuevos y almacenamiento SQLite en modo WAL."""
+        import tempfile
+
+        gestor = GestorFlujos(timeout_segundos=2.0)
+        pkt = {
+            "tiempo": 100.0,
+            "ip_origen": "192.168.1.50",
+            "ip_destino": "192.168.1.100",
+            "puerto_origen": 55000,
+            "puerto_destino": 80,
+            "protocolo": 6,
+            "longitud": 0,
+            "longitud_trama": 60,
+            "flags_tcp": "S",
+        }
+        self.assertEqual(gestor.procesar_paquete(pkt), [])
+        # Antes del timeout no debe expirar
+        self.assertEqual(gestor.expirar_inactivos(101.0), [])
+        # Después del timeout debe liberar el flujo aunque no lleguen paquetes nuevos
+        expirados = gestor.expirar_inactivos(103.0)
+        self.assertEqual(len(expirados), 1)
+        self.assertEqual(expirados[0].total_bytes_trama, 60)
+
+        feat = extraer_features_flujo(expirados[0])
+        pred = self.motor.evaluar_flujo(feat)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ruta_db = os.path.join(tmpdir, "test_nids.db")
+            almacen = AlmacenSQLite(ruta_db=ruta_db)
+            almacen.registrar_lote([(expirados[0], feat, pred)])
+            self.assertEqual(almacen.contar_eventos(), 1)
+            almacen.cerrar()
+
+    def test_correlacion_portscan_multipuerto(self):
+        """Verifica que ráfagas SYN multi-puerto desde la misma IP activen alerta PortScan."""
+        corr = CorrelacionadorRed(ventana_segundos=5.0, umbral_puertos_portscan=5)
+        detectados = []
+        for idx, puerto in enumerate([21, 22, 23, 25, 80, 443]):
+            flujo = FlujoRed({
+                "tiempo": 200.0 + idx * 0.01,
+                "ip_origen": "192.168.1.99",
+                "ip_destino": "192.168.1.10",
+                "puerto_origen": 45000 + idx,
+                "puerto_destino": puerto,
+                "protocolo": 6,
+                "longitud": 0,
+                "longitud_trama": 60,
+                "flags_tcp": "S",
+            })
+            detectados.append(corr.evaluar_correlacion(flujo))
+        self.assertIsNone(detectados[0])
+        self.assertEqual(detectados[4], "PortScan_Correlacion")
+        self.assertEqual(detectados[5], "PortScan_Correlacion")
 
 if __name__ == "__main__":
     unittest.main()

@@ -10,38 +10,37 @@
 
 ## 📌 1. Descripción del Proyecto
 
-Este proyecto consiste en el diseño, implementación y evaluación de un **NIDS** (*Network Intrusion Detection System* / Sistema de Detección de Intrusiones en Red) pasivo y de bajo costo. 
+Este proyecto consiste en el diseño, implementación y evaluación de un **NIDS** (*Network Intrusion Detection System* / Sistema de Detección de Intrusiones en Red) pasivo y de bajo costo desplegado sobre un **servidor Linux embebido (Mini PC / Laptop Debian 12)**.
 
-El sistema monitorea el tráfico de una red local conectándose a un switch administrable mediante **Port Mirroring** (espejado de puertos). Utiliza una **Raspberry Pi** como sensor embebido, la cual agrupa los paquetes de red en **flujos bidireccionales**, calcula **15 características estadísticas clave** basadas en el estándar de referencia académico **CIC-IDS2017**, y clasifica las comunicaciones en tiempo real empleando una arquitectura híbrida de Machine Learning y Deep Learning:
-1. **Random Forest (100 árboles):** Clasificación supervisada veloz para ataques conocidos (*PortScan*).
-2. **XGBoost:** Máxima precisión probabilística y baja tasa de falsos positivos.
-3. **Autoencoder en PyTorch:** Red neuronal profunda de compresión y descompresión para detección no supervisada de anomalías desconocidas (*Zero-Day*).
+El sensor captura tráfico en tiempo real —tanto mediante **Port Mirroring** en interfaz cableada (`enp4s0` en modo promiscuo sin IP) como en modo **WiFi controlado** (`wlp2s0`)—, agrupa los paquetes en **flujos bidireccionales de 5-tupla**, calcula **15 características estadísticas en microsegundos** alineadas al estándar académico **CIC-IDS2017** (incluyendo cálculo exacto de *payload* tipo CICFlowMeter), y clasifica el tráfico empleando una **arquitectura híbrida**:
 
-Las alertas, estadísticas de flujo y métricas se presentan en tiempo real en un **Dashboard web interactivo desarrollado en Streamlit**.
+1. **Random Forest (100 árboles):** Clasificación supervisada multiclase (`BENIGN`, `DoS`, `PortScan`).
+2. **XGBoost Multiclase:** Alta precisión con mínima tasa de falsos positivos.
+3. **Autoencoder en PyTorch:** Red neuronal (`15 → 12 → 8 → 12 → 15`) entrenada solo con tráfico normal para detección no supervisada de anomalías desconocidas (*Zero-Day*, umbral percentil 95: `0.016759`).
+4. **Correlación Temporal Deslizante (`CorrelacionadorRed`):** Detecta en ventana de 5 segundos ráfagas reales de escaneo multi-puerto (`nmap`) e inundación (`hping3`) con *payload* nulo (`0` bytes).
+
+Los eventos clasificados se almacenan concurrentemente en **SQLite (modo WAL)** y se visualizan en vivo en un tablero de monitoreo profesional en **Grafana** (conservando también compatibilidad con el prototipo de dashboard en Streamlit).
 
 ---
 
 ## 🏗️ 2. Arquitectura General del Sistema
 
 ```text
-[ Red de Prueba: Laptops Víctima y Atacante ]
+[ Red de Prueba: Equipo Atacante (nmap, hping3, curl) + Equipo Visor ]
                       │
+                      ▼ (Switch Port Mirroring enp4s0 / WiFi wlp2s0)
+    ┌────────────────────────────────────────────────────────────────────┐
+    │      SERVIDOR SENSOR NIDS (Debian 12 - systemd AmbientCaps)        │
+    │                                                                    │
+    │  1. CAPTURA: Scapy AsyncSniffer + filtro BPF configurables         │
+    │  2. GESTIÓN: Flujos 5-Tupla + expiración silenciosa por timeout    │
+    │  3. EXTRACCIÓN: 15 variables en microsegundos (payload + cable)    │
+    │  4. INFERENCIA HÍBRIDA: RF + XGBoost + Autoencoder + Correlación   │
+    │  5. PERSISTENCIA: SQLite modo WAL con rotación automática          │
+    └────────────────────────────────────────────────────────────────────┘
+                      │ (Lectura concurrente vía frser-sqlite-datasource)
                       ▼
-        [ Switch Administrable (Port Mirroring) ]
-                      │ (Copia idéntica del tráfico)
-                      ▼
-    ┌─────────────────────────────────────────────────────────────┐
-    │          SENSOR EMBEBIDO (Raspberry Pi / Linux)             │
-    │                                                             │
-    │  1. CAPTURA: Scapy (lectura en streaming con generadores)   │
-    │  2. GESTIÓN: Agrupación en 5-Tuplas (Forward / Backward)   │
-    │  3. EXTRACCIÓN: Cálculo de 15 variables en microsegundos    │
-    │  4. INFERENCIA: Random Forest + XGBoost + Autoencoder (MSE) │
-    │  5. ALMACENAMIENTO: Registro en memoria / CSV               │
-    └─────────────────────────────────────────────────────────────┘
-                      │
-                      ▼
-[ Dashboard Web en Streamlit (http://localhost:8501) ]
+    [ Tablero en Tiempo Real en Grafana (http://<IP_SERVIDOR>:3000) ]
 ```
 
 ---
@@ -50,121 +49,94 @@ Las alertas, estadísticas de flujo y métricas se presentan en tiempo real en u
 
 ```text
 PROYECTO_IA/
-├── captura/                 # MÓDULO INTEGRANTE 2: Captura y Procesamiento de Red
-│   ├── captura.py           # Lectura de paquetes (PCAP y captura en vivo con Scapy)
-│   ├── flujos.py            # Agrupador de conversaciones (5-tuplas y control de timeouts)
-│   ├── extraer_features.py  # Cálculo matemático de las 15 variables del modelo
-│   └── requisitos_captura.md# Especificación formal de variables, fórmulas y unidades
-├── dashboard/               # MÓDULO INTEGRANTE 3: Interfaz Gráfica y Monitoreo
-│   └── dashboard.py         # Aplicación web en Streamlit (gráficas, KPIs y alertas)
-├── ml/                      # MÓDULO INTEGRANTE 1: Inteligencia Artificial
-│   ├── entrenar.py          # Script de entrenamiento en Google Colab con CIC-IDS2017
-│   ├── inferencia.py        # Clase MotorInferencia para clasificar flujos en vivo
-│   ├── metricas.json        # Métricas de precisión, recall y matriz de confusión
-│   └── matriz_confusion.png # Visualización del rendimiento de los clasificadores
-├── models/                  # Pesos y configuraciones de los modelos entrenados
-│   ├── autoencoder.pth      # Pesos de la red neuronal en PyTorch
-│   ├── features.json        # Contrato de las 15 características esperadas
-│   ├── label_encoder.joblib # Codificador de clases (BENIGN = 0, PortScan = 1)
-│   ├── rf_model.joblib      # Modelo entrenado de Random Forest
-│   ├── scaler.joblib        # Normalizador de datos (StandardScaler)
-│   ├── umbral.json          # Umbral de error de reconstrucción MSE (1.2344)
-│   └── xgb_model.json       # Modelo entrenado de XGBoost
-├── data/                    # Datos de prueba y resultados
-│   ├── captura_prueba.pcap  # Captura de paquetes reales (tráfico normal + escaneo)
-│   ├── flujos_prueba.csv    # Flujos calculados por el módulo de captura
-│   └── resultados_demo.csv  # Predicciones formateadas para el Dashboard
-├── tests/                   # Pruebas automatizadas de integración
-│   └── test_captura.py      # Test que certifica la compatibilidad Captura <-> IA
-├── main.py                  # Orquestador general del sistema NIDS
-├── requirements.txt         # Dependencias oficiales de Python
-└── README.md                # Documentación del proyecto
+├── captura/                  # MÓDULO INTEGRANTE 2: Captura, Flujos, SQLite y Correlación
+│   ├── captura.py            # Lectura PCAP (yield), payload RFC y AsyncSniffer en vivo
+│   ├── flujos.py             # Gestor de flujos 5-tupla y expiración silenciosa por timeout
+│   ├── extraer_features.py   # Cálculo matemático de las 15 variables en microsegundos
+│   ├── correlacion.py        # Correlacionador temporal para ráfagas PortScan y DoS reales
+│   ├── almacen_sqlite.py     # Persistencia SQLite en modo WAL y rotación automática
+│   └── requisitos_captura.md # Especificación formal de variables, fórmulas y unidades
+├── dashboard/                # MÓDULO INTEGRANTE 3: Interfaz Web (rama feature/dashboard)
+│   └── .gitkeep              # Reservado para la rama Streamlit; producción usa Grafana + SQLite
+├── ml/                       # MÓDULO INTEGRANTE 1: Inteligencia Artificial
+│   ├── entrenar.py           # Script base original (PortScan)
+│   ├── entrenar_completo.py  # Entrenamiento multiclase (BENIGN, DoS, PortScan + Zero-Day)
+│   ├── inferencia.py         # Clase MotorInferencia para clasificar flujos en vivo
+│   ├── metricas.json         # Métricas reales evaluadas sobre 111,761 flujos de prueba
+│   └── matriz_confusion.png  # Matrices de confusión de RF, XGBoost y Autoencoder
+├── models/                   # Modelos entrenados listos para inferencia
+│   ├── autoencoder.pth       # Pesos del Autoencoder PyTorch
+│   ├── features.json         # Contrato de las 15 características esperadas
+│   ├── label_encoder.joblib  # Codificador multiclase (BENIGN=0, DoS=1, PortScan=2)
+│   ├── rf_model.joblib       # Modelo Random Forest multiclase
+│   ├── scaler.joblib         # StandardScaler ajustado sin fuga de datos (fit en train)
+│   ├── umbral.json           # Umbral MSE percentil 95 (0.016759)
+│   └── xgb_model.json        # Modelo XGBoost multiclase
+├── data/                     # Datos de prueba y exportación local (.db ignorados en Git)
+│   ├── captura_prueba.pcap   # Captura de prueba (HTTP, DNS y escaneo SYN)
+│   ├── flujos_prueba.csv     # Flujos extraídos de prueba
+│   └── resultados_demo.csv   # Salida de validación en modo archivo
+├── tests/                    # Pruebas automatizadas de integración
+│   └── test_captura.py       # 5 pruebas unitarias (features, IA, SQLite WAL, correlación)
+├── main.py                   # Orquestador dual (--pcap y --live con --iface/--bpf)
+├── requirements.txt          # Dependencias oficiales de Python
+└── README.md                 # Documentación oficial del proyecto
 ```
 
 ---
 
-## ⚙️ 4. Instalación y Puesta en Marcha
+## 📊 4. Resultados y Evaluación Experimental
 
-### En Linux (Ubuntu / Debian / Raspberry Pi OS):
+### A. Evaluación en Dataset Público (CIC-IDS2017: Friday PortScan + Wednesday DoS)
+Entrenamiento balanceado sobre **558,804 flujos** (`200,000` BENIGN, `200,000` DoS, `158,804` PortScan), evaluación en **111,761 flujos de prueba** y validación *Zero-Day* con **11 muestras de Heartbleed** nunca vistas durante el entrenamiento:
 
+| Modelo | Precisión | Recall | F1-Score | Tasa de Falsos Positivos (FPR) |
+| :--- | :---: | :---: | :---: | :---: |
+| **Random Forest** | **99.87%** | **99.87%** | **99.87%** | `0.29%` |
+| **XGBoost Multiclase** | **99.84%** | **99.84%** | **99.84%** | `0.36%` |
+| **Autoencoder PyTorch** | **90.88%** | `28.93%` | `43.89%` | `5.21%` |
+
+* **Detección *Zero-Day* (`Heartbleed`):** **11 / 11 (100%)** detectados como anomalía por el Autoencoder sin haber visto ese ataque en entrenamiento.
+
+### B. Evaluación con Tráfico Propio en Laboratorio Controlado (WiFi / Debian 12)
+Validación en tiempo real frente a tráfico web legítimo (`curl`), escaneo de puertos (`nmap -sS -p 1-500`) e inundación controlada (`hping3 -S --flood -p 8080`) visualizada en vivo en Grafana:
+
+| Clasificación / Motivo | Eventos Registrados (SQLite) | Descripción |
+| :--- | :---: | :--- |
+| **`DoS_Correlacion` + `ML_DoS`** | `2,830` (`2,827` + `3`) | Ráfagas de inundación `hping3` capturadas en vivo |
+| **`PortScan_Correlacion`** | `1,712` | Barrido de puertos `nmap -sS` detectado por ventana temporal |
+| **`Autoencoder_ZeroDay`** | `202` | Anomalías estadísticas por encima del umbral MSE |
+| **`Normal`** | `778` | Tráfico legítimo HTTP, Grafana y red local |
+
+---
+
+## ⚙️ 5. Instalación y Modos de Ejecución
+
+### Instalación rápida (Linux / Debian / Ubuntu)
 ```bash
-# 1. Clonar el repositorio
 git clone https://github.com/RenegdontTYPE/PROYECTO_IA.git
 cd PROYECTO_IA
-
-# 2. Crear y activar entorno virtual
 python3 -m venv venv
-source venv/bin/activate
-
-# 3. Instalar librerías requeridas
-pip install -r requirements.txt
+./venv/bin/pip install torch --index-url https://download.pytorch.org/whl/cpu
+./venv/bin/pip install -r requirements.txt
 ```
 
-### En Windows:
-
-```cmd
-:: 1. Clonar el repositorio
-git clone https://github.com/RenegdontTYPE/PROYECTO_IA.git
-cd PROYECTO_IA
-
-:: 2. Crear y activar entorno virtual
-python -m venv venv
-venv\Scripts\activate
-
-:: 3. Instalar librerías requeridas
-pip install -r requirements.txt
-```
-*(Nota para Windows: Para capturas en vivo de tarjeta de red se requiere instalar [Npcap](https://npcap.com/)).*
-
----
-
-## 🚀 5. Modos de Ejecución
-
-### Opción A: Ejecutar el Sistema Completo de Extremo a Extremo (Consola)
-Procesa la captura de tráfico, extrae las 15 variables, evalúa con la Inteligencia Artificial y exporta los datos:
+### Modos de uso
 ```bash
-python main.py
-```
+# 1. Ejecutar pruebas automatizadas de integración (5 tests)
+./venv/bin/python3 tests/test_captura.py
 
-### Opción B: Ejecutar la Interfaz Web (Dashboard)
-Abre el panel interactivo en tu navegador web:
-```bash
-streamlit run dashboard/dashboard.py
-```
-*Se abrirá automáticamente en `http://localhost:8501` mostrando contadores, gráficas temporales y tabla de flujos clasificados.*
+# 2. Procesar un archivo PCAP y exportar a SQLite + CSV
+./venv/bin/python3 main.py --pcap data/captura_prueba.pcap
 
-### Opción C: Ejecutar Pruebas Automatizadas de Integración
-Valida que el contrato de datos entre captura y Machine Learning se cumpla sin errores:
-```bash
-python tests/test_captura.py
+# 3. Ejecutar el sensor en tiempo real (requiere privilegios de red o AmbientCapabilities)
+./venv/bin/python3 main.py --live --iface wlp2s0 --timeout 5 --bpf "ip and (tcp or udp) and not port 22"
 ```
 
 ---
 
-## 📊 6. Las 15 Características Calculadas
-
-| # | Característica | Unidad | Descripción |
-|---|---|---|---|
-| 1 | `Destination Port` | Entero | Puerto de destino del flujo |
-| 2 | `Flow Duration` | $\mu s$ | Duración en microsegundos |
-| 3 | `Total Fwd Packets` | Entero | Paquetes en sentido Forward (Cliente $\to$ Servidor) |
-| 4 | `Total Backward Packets` | Entero | Paquetes en sentido Backward (Servidor $\to$ Cliente) |
-| 5 | `Total Length of Fwd Packets` | Bytes | Volumen transmitido por el cliente |
-| 6 | `Total Length of Bwd Packets` | Bytes | Volumen transmitido por el servidor |
-| 7 | `Fwd Packet Length Max` | Bytes | Tamaño máximo de paquete Forward |
-| 8 | `Fwd Packet Length Min` | Bytes | Tamaño mínimo de paquete Forward |
-| 9 | `Fwd Packet Length Mean` | Bytes | Tamaño promedio de paquete Forward |
-| 10 | `Bwd Packet Length Max` | Bytes | Tamaño máximo de paquete Backward |
-| 11 | `Bwd Packet Length Min` | Bytes | Tamaño mínimo de paquete Backward |
-| 12 | `Bwd Packet Length Mean` | Bytes | Tamaño promedio de paquete Backward |
-| 13 | `Flow Bytes/s` | Bytes/s | Tasa de transferencia en bytes por segundo |
-| 14 | `Flow Packets/s` | Pkts/s | Frecuencia de transmisión en paquetes por segundo |
-| 15 | `Average Packet Size` | Bytes | Tamaño medio general de paquete en la conversación |
-
----
-
-## 👥 7. Integrantes y Asignación de Roles
+## 👥 6. Integrantes y Asignación de Roles
 
 * **Integrante 1 (Steven):** Modelos de Machine Learning y Deep Learning (Random Forest, XGBoost, Autoencoder en PyTorch).
-* **Integrante 2:** Captura de paquetes en streaming con Scapy, gestor de flujos bidireccionales y extracción de características numéricas.
-* **Integrante 3 (Alex):** Dashboard interactivo de visualización y monitoreo de alertas en Streamlit.
+* **Integrante 2:** Captura en tiempo real con Scapy, gestor de flujos 5-tupla, extracción de 15 características, correlación temporal, persistencia SQLite WAL y despliegue en servidor Debian 12.
+* **Integrante 3 (Alex):** Visualización y monitoreo de alertas (prototipo Streamlit + integración hacia Grafana).

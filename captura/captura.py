@@ -5,8 +5,31 @@ Responsable de leer paquetes desde un archivo .pcap o en vivo desde la interfaz 
 """
 
 import os
-from typing import Generator, Optional, Dict, Any
-from scapy.all import PcapReader, sniff, IP, TCP, UDP
+import queue
+from typing import Any, Dict, Generator, Optional
+from scapy.all import AsyncSniffer, IP, PcapReader, TCP, UDP, sniff
+
+
+def _calcular_longitud_payload(pkt, capa_ip) -> int:
+    """
+    Calcula la longitud real de los datos útiles (payload) de TCP/UDP usando
+    las cabeceras IP/TCP (excluyendo cabeceras y relleno Ethernet), igual que CICFlowMeter.
+    """
+    ip_total = capa_ip.len if capa_ip.len is not None else len(capa_ip)
+    ip_header = (capa_ip.ihl if capa_ip.ihl is not None else 5) * 4
+
+    if pkt.haslayer(TCP):
+        capa_tcp = pkt[TCP]
+        tcp_header = (capa_tcp.dataofs if capa_tcp.dataofs is not None else 5) * 4
+        return max(0, int(ip_total - ip_header - tcp_header))
+
+    if pkt.haslayer(UDP):
+        capa_udp = pkt[UDP]
+        udp_total = capa_udp.len if capa_udp.len is not None else max(0, ip_total - ip_header)
+        return max(0, int(udp_total - 8))
+
+    return 0
+
 
 def extraer_info_paquete(pkt) -> Optional[Dict[str, Any]]:
     """
@@ -19,7 +42,8 @@ def extraer_info_paquete(pkt) -> Optional[Dict[str, Any]]:
     capa_ip = pkt[IP]
     ip_origen = capa_ip.src
     ip_destino = capa_ip.dst
-    longitud = len(pkt)
+    longitud_trama = len(pkt)
+    longitud_payload = _calcular_longitud_payload(pkt, capa_ip)
     marca_tiempo = float(pkt.time)
 
     puerto_origen = 0
@@ -47,9 +71,11 @@ def extraer_info_paquete(pkt) -> Optional[Dict[str, Any]]:
         "puerto_origen": puerto_origen,
         "puerto_destino": puerto_destino,
         "protocolo": protocolo,
-        "longitud": longitud,
-        "flags_tcp": flags_tcp
+        "longitud": longitud_payload,
+        "longitud_trama": longitud_trama,
+        "flags_tcp": flags_tcp,
     }
+
 
 def leer_pcap(ruta_pcap: str) -> Generator[Dict[str, Any], None, None]:
     """
@@ -65,17 +91,43 @@ def leer_pcap(ruta_pcap: str) -> Generator[Dict[str, Any], None, None]:
             if info is not None:
                 yield info
 
-def capturar_en_vivo(interfaz: Optional[str] = None, 
-                      filtro_bpf: str = "ip and (tcp or udp)", 
-                      cantidad: int = 0) -> Generator[Dict[str, Any], None, None]:
+
+def capturar_en_vivo(
+    interfaz: Optional[str] = None,
+    filtro_bpf: str = "ip and (tcp or udp)",
+    cantidad: int = 0,
+) -> Generator[Dict[str, Any], None, None]:
     """
-    Captura paquetes en tiempo real desde la interfaz de red (ej. 'eth0' en Raspberry Pi).
-    - interfaz: Nombre de la interfaz (None usa la predeterminada del sistema).
-    - filtro_bpf: Filtro Berkeley Packet Filter para solo escuchar tráfico IP relevante.
-    - cantidad: Cantidad de paquetes (0 = infinito hasta interrumpir).
+    Captura paquetes en tiempo real de forma bloqueante (útil para pruebas puntuales).
     """
-    # Usamos sniff de Scapy pasando un generador a través de una cola interna
     for pkt in sniff(iface=interfaz, filter=filtro_bpf, count=cantidad, store=False):
         info = extraer_info_paquete(pkt)
         if info is not None:
             yield info
+
+
+def iniciar_captura_asincrona(
+    cola_paquetes: "queue.Queue[Dict[str, Any]]",
+    interfaz: Optional[str] = None,
+    filtro_bpf: str = "ip and (tcp or udp)",
+) -> AsyncSniffer:
+    """
+    Inicia un sniffer asíncrono en segundo plano que deposita paquetes IP/TCP/UDP
+    en una cola thread-safe sin bloquear el temporizador de expiración de flujos.
+    """
+    def _al_recibir(pkt) -> None:
+        info = extraer_info_paquete(pkt)
+        if info is not None:
+            try:
+                cola_paquetes.put_nowait(info)
+            except queue.Full:
+                pass  # Evitar colapso de RAM si hay una ráfaga extrema superior a la capacidad
+
+    sniffer = AsyncSniffer(
+        iface=interfaz,
+        filter=filtro_bpf,
+        prn=_al_recibir,
+        store=False,
+    )
+    sniffer.start()
+    return sniffer
